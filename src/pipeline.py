@@ -156,6 +156,7 @@ def clean_section(section: list[tuple[int, str]]) -> list[tuple[int, list[str]]]
             first, last = 0, len(lines) - 1
         for i, line in enumerate(lines):
             line = line.strip()
+            line = line.replace("\x00", "").replace("\x01", "")
             if i == first and (line.isdigit() or line.startswith("Published as a conference paper at")):
                 continue
             if i == last and line.isdigit():
