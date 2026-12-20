@@ -2,7 +2,7 @@
 
 A RAG pipeline over 21 arXiv papers on LLMs, embeddings and retrieval. It answers questions with sentence-level citations (paper ID + page), and every chunking, retrieval and routing choice is measured against a hand-labelled evaluation set.
 
-Built to learn RAG properly. The baseline is written by hand with no framework. I then rebuilt it in LangChain to see what a framework does and does not do for you, and added a LangGraph corrective-RAG flow with refusal paths and pytest guardrail tests. The baseline's design decisions are recorded in [`docs/DESIGN_NOTE.MD`](docs/DESIGN_NOTE.MD). Everything runs locally on free tools.
+Built to learn RAG properly. The baseline is written by hand with no framework. I then rebuilt it in LangChain to see what a framework does and does not do for you, and added a LangGraph corrective-RAG flow with refusal paths and pytest guardrail tests. The baseline's design decisions are recorded in [`docs/DESIGN_NOTE.MD`](docs/DESIGN_NOTE.MD). Everything runs locally on free tools. The pipeline is also served as a FastAPI service (`/ask`, `/ingest`, `/health`) with route tests.
 
 ## How it works
 
@@ -110,16 +110,42 @@ Guardrail checks are pytest tests in `tests/test_guardrails.py` (19 passing and 
 
 Known gaps: email lists written as `{a,b}@domain` are not matched by the masking pattern, the permission filter takes one paper and not a list, and the injection tests use one payload that contradicts the prompt rules.
 
+## FastAPI service
+
+The corrective-RAG graph and the ingest steps are served by a FastAPI app in `src/app/`. Ollama and Postgres must be running. Start it from `src/` (the first start takes about 15 s while the embedding model loads), then open `http://127.0.0.1:8000/docs` for the interactive page:
+
+```bash
+cd src
+uvicorn app.main:app --reload
+```
+
+| Route | Input | Success response | Errors |
+|---|---|---|---|
+| `GET /health` | none | `{"status": "ok"}` | none |
+| `POST /ask` | JSON: `question` (1 to 1000 characters), optional `doc_id` | `answer` (sentences with citations, or `null`), `refused`, `refused_by`, `path`, `latency` | 422 for an empty, missing or too long question |
+| `POST /ingest` | multipart upload of one PDF named by its arXiv id, for example `2505.03275.pdf` | `filename`, `doc_id`, `page_count`, `chunk_count`, `size_bytes` | 400 empty file or no filename, 413 over 10 MB, 415 not a PDF, 422 name is not an arXiv id or no text could be extracted |
+
+- **Startup:** the compiled graph and the retrieval settings are built once, in the app's lifespan hook, and kept in `app.state`. Each request builds only its own state and context.
+- **`/ask`:** `doc_id` limits retrieval to one paper. A refused question returns `refused: true`, `answer: null` and the node that refused it in `refused_by`. `path` lists the graph nodes the question went through. The `doc_id` is a filter the caller chooses, not access control.
+- **`/ingest`:** checks the file name, size and the `%PDF-` signature, saves the upload to a temporary folder (deleted afterwards), then runs the build steps from `src/utils.py`: load pages, split sections, clean, chunk, embed. It deletes the existing rows for that `doc_id` and inserts the new ones in one transaction, so re-uploading a paper replaces it and a failure leaves the old rows in place. The `doc_id` is the file name without `.pdf`, so a `v2` suffix makes a separate document.
+
+**Tests:** `tests/test_api.py` has 14 tests and does not call Ollama. The `/ask` tests put a fake graph in `app.state` and check what the route sends in (`doc_id`, the question) and what it returns. The `/ingest` tests send bytes through `TestClient` and use pytest's `monkeypatch` to replace `build_chunk` and `load_index`, so nothing is written to Postgres. They check the route's behaviour, not answer quality. Importing the app opens a Postgres connection, so Postgres must be running.
+
+```bash
+python -m pytest -v tests/test_api.py
+```
+
 ## Stack
 
-Python · PyMuPDF · sentence-transformers (nomic-embed-text-v1.5, cross-encoder reranker) · NumPy · PostgreSQL + pgvector (HNSW, in Docker) · psycopg · Pydantic · Ollama (Llama 3.2 3B) · bm25s · LangChain · LangGraph · pytest · pandas
+Python · PyMuPDF · sentence-transformers (nomic-embed-text-v1.5, cross-encoder reranker) · NumPy · PostgreSQL + pgvector (HNSW, in Docker) · psycopg · Pydantic · Ollama (Llama 3.2 3B) · bm25s · LangChain · LangGraph · FastAPI · uvicorn · pytest · pandas
 
 ## Run it
 
-**Prerequisites:** Python 3.11+, [Ollama](https://ollama.com) with `llama3.2:3b` pulled, and (for the pgvector path) a local Postgres with the pgvector extension. Put `POSTGRES_PASSWORD` in a `.env` file.
+**Prerequisites:** Python 3.12+ (developed on 3.14), [Ollama](https://ollama.com) with `llama3.2:3b` pulled, and (for the pgvector path) a local Postgres with the pgvector extension. Put `POSTGRES_PASSWORD` in a `.env` file.
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt        # runtime packages
+pip install -r requirements-dev.txt    # adds pytest and httpx for the tests
 
 # Build the index from PDFs in data/papers (see papers.txt for the list)
 python src/build.py --chunk_size 300 --chunk_overlap 75 --run_name C_300_75
@@ -147,10 +173,15 @@ src/build.py           build an index for one chunking configuration
 src/ask.py             ask one question from the command line
 src/evaluate.py        run the evaluation set, write results to results/
 src/crag.py            LangGraph corrective-RAG flow: retrieve, grade, rewrite, generate, refuse
+src/utils.py           ingest helpers: load_pages, split_sections, clean_section, build_chunk, load_index
+src/app/main.py        FastAPI app: /health, /ask, /ingest
+src/app/schemas.py     request and response models
 src/chainRag.ipynb     LangChain rebuild and the chain_rag experiments
 src/crag.ipynb         corrective-RAG runs and result writing
 src/indexing.ipynb     load embeddings into Postgres/pgvector
 tests/test_guardrails.py  pytest guardrail tests
+tests/test_api.py      pytest route tests for the API (fake graph, monkeypatched ingest)
+requirements*.txt      runtime packages, and dev packages for the tests
 docs/DESIGN_NOTE.MD    design decisions and reasoning per stage
 data/input/            evaluation dataset
 results/               one spreadsheet per experiment run
@@ -164,5 +195,6 @@ The hybrid, rerank and multi-query experiments live in a notebook, not in `src/`
 - Hallucination and answer graders for the CRAG flow, neighbour-chunk expansion for multi-part questions, and a larger local grader model
 - Automated evaluation (retrieval metrics plus LLM-as-judge) to replace manual grading
 - Better table extraction for merged cells
-- Relative paths and config instead of hard-coded local paths (the tests currently add an absolute path to `sys.path`), and a complete `requirements.txt` (it does not yet list langchain, langgraph, bm25s, psycopg, ollama or pytest)
-- A FastAPI service, a container, CI with an evaluation check, and a deployed version (Cloud Run)
+- Relative paths and config instead of hard-coded local paths (the tests currently add an absolute path to `sys.path`, and the database connection settings are hard-coded)
+- A container (Docker and compose), CI with an evaluation check, and a deployed version (Cloud Run)
+- API follow-ups: load the embedding model and database connection once (`crag.py` and `utils.py` each load their own copy of the model), a connection pool, the shared models in one module, and real access control, since `doc_id` is only a filter the caller chooses
