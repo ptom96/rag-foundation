@@ -1,0 +1,254 @@
+import pandas as pd
+from typing_extensions import TypedDict
+from pydantic import BaseModel, Field
+from pathlib import Path
+from sentence_transformers import SentenceTransformer
+from typing import Literal
+from ollama import chat
+import pymupdf
+import os
+import re
+import numpy as np
+import json
+from langchain_community.document_loaders import PyMuPDFLoader
+import psycopg
+import os
+import json
+from dotenv import load_dotenv
+import numpy as np
+from pgvector.psycopg import register_vector
+from crag import Chunk, RetrievedChunk, Citation, AnswerSentence, Answer
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
+
+
+model = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True, device="cpu")
+
+def get_text_splitter():
+    return RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=75)
+
+def is_appendix_heading(lines: list[str], i: int) -> bool:
+    s = lines[i].strip()
+    if s.lower() == "appendix":
+        return True
+    if s == "A":
+        for nxt in lines[i + 1:]:
+            nxt = nxt.strip()
+            if nxt:                      # first non-empty line after the "A"
+                return nxt[0].isupper()
+    return False
+
+def load_pages(path: str) -> list[str]:
+    """Returns list of pages from the given file path.
+    
+    Args:
+        path (str): The file path to each paper.
+    
+    The page number of item i is i + 1 (pages are numbered from 1, matching the PDF page index).
+    Returns:
+        list: A list of Document objects.
+    
+    """
+    loader = PyMuPDFLoader(path)
+    docs = loader.load()
+    doc_id = Path(path).stem
+    pages = []
+    for page in docs:
+        page.metadata["doc_id"] = doc_id
+        page.metadata["page_number"] = page.metadata["page"] + 1
+        pages.append(page)
+    return docs
+
+def split_sections(pages: list[str]) -> dict[str, list[tuple[int, str]]]:
+    """Returns a dictionary containing section and section pages.
+        
+        Args:
+            pages (list[str]): list of pages from the document.
+
+        Definition:
+            A section is defined as a part of the document that starts with a section heading and ends before the next section heading.
+            If no heading, then the section is by default content for the text.
+            If reference is in middle of page, text after the reference is considered part of the reference section.
+        
+        Returns:
+            dict: A dictionary containing section and section pages, where the key is the section name and the value is a list of tuples containing the page number and the text on that page.
+        
+        """
+    sections = {
+        "Content": [],
+        "References": [],
+        "Appendix": []
+    }
+    ref_found = False
+    appendix_found = False
+    for page_num, page in enumerate(pages, start=1):
+        ref_text = ""
+        appendix_text = ""
+        content = ""
+        lines = page.split("\n")
+        for i, line in enumerate(lines):
+            if ref_found and not is_appendix_heading(lines, i):
+                ref_text += line + "\n"
+            elif appendix_found and line.strip().lower() != "references":
+                appendix_text += line + "\n"
+            elif line.strip().lower() == "references":
+                if appendix_found:
+                    appendix_found = False
+                ref_found = True
+                ref_text += line + "\n"
+            elif is_appendix_heading(lines, i) and ref_found:
+                if ref_found:
+                    ref_found = False
+                appendix_found = True
+                appendix_text += line + "\n"
+            else:
+                content += line + "\n"
+        if content != "":
+            sections["Content"].append((page_num, content))
+        if ref_text != "":
+            sections["References"].append((page_num, ref_text))
+        if appendix_text != "":
+            sections["Appendix"].append((page_num, appendix_text))
+    return sections
+
+def clean_section(section: list[tuple[int, str]]) -> list[tuple[int, list[str]]]:
+    """Cleans a section by removing any empty text entries/removing unwanted new line strings between sentences 
+        or removing emtpy lines or removing unwanted data (for eg: lines with only digits or removing roman letters etc.).
+
+        Args:
+            section (list[tuple[int, str]]): A list of tuples containing the page number and the text on that page.
+
+        Returns:
+            list[tuple[int, list[str]]]: A cleaned list of tuples containing the page number and a list of paragraphs on that page.
+
+    """
+
+    cleaned_section = []
+    roman_numeral = re.compile(
+        r"(?i)M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})"
+    )
+    for page_number, text in section:
+        sentences = []
+        page_text = ""
+        text = text.split("arXiv Template\nA PREPRINT\n")[-1]
+        lines = text.split("\n")
+        non_empty = [i for i, l in enumerate(lines) if l.strip()]
+        if non_empty:
+            first, last = non_empty[0], non_empty[-1]
+        else:
+            first, last = 0, len(lines) - 1
+        for i, line in enumerate(lines):
+            line = line.strip()
+            line = line.replace("\x00", "").replace("\x01", "")
+            if i == first and (line.isdigit() or line.startswith("Published as a conference paper at")):
+                continue
+            if i == last and line.isdigit():
+                continue
+            page_text += line + "\n"
+        paragraph = re.split(r"(?<=\.)\n", page_text)
+        for sentence in paragraph:
+            sentence = sentence.strip()
+            sentence = sentence.replace("-\n", "")
+            idx = sentence.find("\n")
+            if idx != -1:
+                sentence = sentence.replace("\n", " ")
+            if (sentence.isdigit() or sentence.isspace() or not sentence.strip() or sentence.startswith(("arXiv","Preprint","URL","org","doi")) or ("arXiv" in sentence) or (roman_numeral.fullmatch(sentence)) or (sentence.isalpha() and len(sentence) ==1)) and (len(sentence) < 50):
+                continue
+            sentences.append(sentence)
+        if sentences:
+            cleaned_section.append((page_number, sentences))
+    return cleaned_section
+
+def build_chunk(pdf_path, doc_id):
+    docs = []
+    pages = load_pages(str(pdf_path))
+    sections = split_sections([p.page_content for p in pages])
+    for section_name, section_pages in sections.items():
+        cleaned_section = clean_section(section_pages)
+        for i in range(len(cleaned_section)):
+            page_number, texts = cleaned_section[i]
+            text = "\n\n".join(texts)
+            doc = Document(
+                page_content=text,
+                metadata={"doc_id": doc_id, "page_number": page_number, "section_tag": section_name},
+            )
+            docs.append(doc)
+    text_splitter = get_text_splitter()
+    texts = text_splitter.split_documents(docs)
+    page_count = len(pages)
+
+    return texts, page_count
+def load_index(documents: list[Document], doc_id_temp: str):
+    embed_texts = []
+    metadatas = []
+    rows=[]
+    counter = 0
+    section_temp = None
+    doc_id_temp = None
+    batch_sz = 100
+    run_name = "chain_rag_actual"
+    load_dotenv()
+    password = os.getenv("POSTGRES_PASSWORD")
+    for doc in documents:
+        if not section_temp and not doc_id_temp:
+            section_temp = doc.metadata.get("section_tag")
+            doc_id_temp = doc.metadata.get("doc_id")
+        content_text = doc.page_content
+        embedding_text = "search_document: " + content_text
+        embed_texts.append(embedding_text)
+        if doc.metadata.get("section_tag") != section_temp or doc.metadata.get("doc_id") != doc_id_temp:
+            counter = 0
+            section_temp = doc.metadata.get("section_tag")
+            doc_id_temp = doc.metadata.get("doc_id")
+        metadatas.append(
+            {"chunk_id": doc.metadata.get("doc_id")+f"_{doc.metadata.get("section_tag")}_{counter:04d}",
+            "text": content_text,
+            "doc_id": doc.metadata.get("doc_id"),
+            "page_number": doc.metadata.get("page_number"),
+            "section_tag": doc.metadata.get("section_tag")}
+        )
+        counter += 1
+    embeddings = model.encode(embed_texts, 
+                    normalize_embeddings=True, 
+                    batch_size=16,
+                    show_progress_bar=True)
+    sql_insert = "INSERT INTO chain_rag (chunk_id, run_name, vecembed, text, section_tag, page_number, doc_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+    if len(embeddings) != len(metadatas):
+        raise ValueError("Vector and metadata lengths do not match")
+    if len(embeddings[0]) != 768:
+        raise ValueError(f"Embedding at index 0 does not have the expected length of 768")
+    # Connect to an existing database
+    with psycopg.connect(dbname="postgres", user="postgres", host="localhost", password=password, port=5432) as conn:
+        register_vector(conn)
+
+        # Open a cursor to perform database operations
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM chain_rag WHERE doc_id = %s", (doc_id_temp,))
+            for idx in range(len(embeddings)):
+                # Pass data to fill a query placeholders and let Psycopg perform
+                # the correct conversion (no SQL injections!)
+                # metadatas[idx]["text"] = metadatas[idx]["text"].replace("\x00", "").replace("\x01", "")
+                rows.append((metadatas[idx]["chunk_id"], run_name, embeddings[idx], metadatas[idx]["text"].replace("\x00", "").replace("\x01", ""), metadatas[idx]["section_tag"], metadatas[idx]["page_number"], metadatas[idx]["doc_id"]))
+                if len(rows) >= batch_sz:
+                    # print(rows)
+                    cur.executemany(
+                        sql_insert,
+                        rows
+                    )
+                    rows.clear()
+            # Insert any remaining rows
+            if rows:
+                cur.executemany(
+                    sql_insert,
+                    rows
+                )
+                rows.clear()
+            cur.execute("SELECT count(*) FROM chain_rag")
+            print("Total rows inserted:", cur.fetchone())
+            cur.execute("SELECT section_tag, count(*) FROM chain_rag GROUP BY section_tag")
+            print("Rows per section tag:", cur.fetchall())
+
+            # Make the changes to the database persistent
+            conn.commit()
+
+
