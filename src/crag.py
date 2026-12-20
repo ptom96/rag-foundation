@@ -4,6 +4,7 @@ from typing import Annotated, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 import pandas as pd
 import time
+import warnings
 from typing_extensions import TypedDict
 from pydantic import BaseModel, Field, field_validator
 from pathlib import Path
@@ -111,6 +112,18 @@ def extract_tokens(question):
         ):
             tokens.append(token.lower())
     return tokens
+
+def mask_pii(text):
+    # Mask email addresses
+    text = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', '[EMAIL]', text)
+    # Mask phone numbers (simple pattern, can be improved)
+    text = re.sub(r'\b\d{3}[-.\s]??\d{3}[-.\s]??\d{4}\b', '[PHONE]', text)
+    return text
+
+def mask_answer(answer: Answer):
+    for sentence in answer.sentences:
+        sentence.text = mask_pii(sentence.text)
+    return answer
 
 # retrieval node
 def retrievepg(state: RagState, runtime: Runtime[RuntimeContext]):
@@ -296,6 +309,7 @@ def generator(state: RagState):
     except Exception as e:
         print(f"Error validating answer: {e} Answer text: {answer_text}")
         return {"answer": None, "outcome": "Refused", "refused_by": "generator", "citation_check": "Refusal", "path": ["generator"], "latency": latency}
+    answer = mask_answer(answer)
     for sentence in answer.sentences:
         citations.extend(sentence.citations)
         if refusal_message in sentence.text:
