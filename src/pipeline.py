@@ -8,20 +8,19 @@ from ollama import chat
 import psycopg
 from dotenv import load_dotenv
 from pgvector.psycopg import register_vector
-load_dotenv()
 import pymupdf
 import os
 import re
 import numpy as np
 import json
 import warnings
+from config import POSTGRES_PASSWORD, POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER, POSTGRES_DB
 
 FOLDER_PATH = "/Users/tomthomas/Documents/rag-foundation/data/papers"
 paths = list(Path(FOLDER_PATH).glob("*.pdf"))
 OUTPUT_PATH = "/Users/tomthomas/Documents/rag-foundation/output"
 model = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True, device="cpu")
-password = os.getenv("POSTGRES_PASSWORD")
-conn = psycopg.connect(dbname="postgres", user="postgres", host="localhost", password=password, autocommit = True, port=5432)
+conn = psycopg.connect(dbname=POSTGRES_DB, user=POSTGRES_USER, host=POSTGRES_HOST, password=POSTGRES_PASSWORD, autocommit = True, port=POSTGRES_PORT)
 register_vector(conn)
 
 class Chunk(BaseModel):

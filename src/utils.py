@@ -14,12 +14,12 @@ from langchain_community.document_loaders import PyMuPDFLoader
 import psycopg
 import os
 import json
-from dotenv import load_dotenv
 import numpy as np
 from pgvector.psycopg import register_vector
 from crag import Chunk, RetrievedChunk, Citation, AnswerSentence, Answer
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
+from config import POSTGRES_PASSWORD, POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER, POSTGRES_DB
 
 
 model = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True, device="cpu")
@@ -187,8 +187,6 @@ def load_index(documents: list[Document], doc_id_temp: str):
     doc_id_temp = None
     batch_sz = 100
     run_name = "chain_rag_actual"
-    load_dotenv()
-    password = os.getenv("POSTGRES_PASSWORD")
     for doc in documents:
         if not section_temp and not doc_id_temp:
             section_temp = doc.metadata.get("section_tag")
@@ -218,9 +216,8 @@ def load_index(documents: list[Document], doc_id_temp: str):
     if len(embeddings[0]) != 768:
         raise ValueError(f"Embedding at index 0 does not have the expected length of 768")
     # Connect to an existing database
-    with psycopg.connect(dbname="postgres", user="postgres", host="localhost", password=password, port=5432) as conn:
+    with psycopg.connect(dbname=POSTGRES_DB, user=POSTGRES_USER, host=POSTGRES_HOST, password=POSTGRES_PASSWORD, port=POSTGRES_PORT) as conn:
         register_vector(conn)
-
         # Open a cursor to perform database operations
         with conn.cursor() as cur:
             cur.execute("DELETE FROM chain_rag WHERE doc_id = %s", (doc_id_temp,))

@@ -26,11 +26,11 @@ from pgvector.psycopg import register_vector
 from langgraph.runtime import Runtime
 from collections import Counter
 import string
+from config import POSTGRES_PASSWORD, POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER, POSTGRES_DB
 
 # Load models and set up database connection
 model = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True, device="cpu")
-password = os.getenv("POSTGRES_PASSWORD")
-conn = psycopg.connect(dbname="postgres", user="postgres", host="localhost", password=password, autocommit = True, port=5432)
+conn = psycopg.connect(dbname=POSTGRES_DB, user=POSTGRES_USER, host=POSTGRES_HOST, password=POSTGRES_PASSWORD, autocommit = True, port=POSTGRES_PORT)
 register_vector(conn)
 refusal_text = "Sorry context doesn't have enough details to answer the question."
 
