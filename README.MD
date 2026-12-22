@@ -2,7 +2,7 @@
 
 A RAG pipeline over 21 arXiv papers on LLMs, embeddings and retrieval. It answers questions with sentence-level citations (paper ID + page), and every chunking, retrieval and routing choice is measured against a hand-labelled evaluation set.
 
-Built to learn RAG properly. The baseline is written by hand with no framework. I then rebuilt it in LangChain to see what a framework does and does not do for you, and added a LangGraph corrective-RAG flow with refusal paths and pytest guardrail tests. The baseline's design decisions are recorded in [`docs/DESIGN_NOTE.MD`](docs/DESIGN_NOTE.MD). Everything runs locally on free tools. The pipeline is also served as a FastAPI service (`/ask`, `/ingest`, `/health`) with route tests.
+Built to learn RAG properly. The baseline is written by hand with no framework. I then rebuilt it in LangChain to see what a framework does and does not do for you, and added a LangGraph corrective-RAG flow with refusal paths and pytest guardrail tests. The baseline's design decisions are recorded in [`docs/DESIGN_NOTE.MD`](docs/DESIGN_NOTE.MD). Everything runs locally on free tools. The pipeline is also served as a FastAPI service (`/ask`, `/ingest`, `/health`) with route tests, and packaged with Docker Compose (API + Postgres).
 
 ## How it works
 
@@ -135,13 +135,31 @@ uvicorn app.main:app --reload
 python -m pytest -v tests/test_api.py
 ```
 
+## Run with Docker
+
+`compose.yaml` starts two containers: `db` (Postgres 17 with pgvector) and `api` (the FastAPI service, built from the `Dockerfile`). Ollama is not part of the stack. It runs on the host, and the API container reaches it at `host.docker.internal:11434`.
+
+```bash
+cp .env.example .env          # then set POSTGRES_PASSWORD in .env
+ollama pull llama3.2:3b       # Ollama must be running on the host
+docker compose up --build
+```
+
+Then open `http://127.0.0.1:8000/docs`. Stop with Ctrl+C, or `docker compose down` from another terminal (the data is kept).
+
+- **The database starts empty.** On the first start, `db/init.sql` creates the `chain_rag` table and its HNSW index. Until a paper is ingested, every question is refused. Load a paper with `/ingest` on the docs page, or with `curl -F "file=@data/papers/2505.03275.pdf" http://127.0.0.1:8000/ingest`. The PDFs themselves are not in the repo.
+- **First start is slow.** The embedding model (about 550 MB) is downloaded into the `hf-cache` volume once, and later starts reuse it.
+- **One password, two jobs.** The `POSTGRES_PASSWORD` in `.env` is used to create the database and by the API to log in. Changing it after the database exists does not change the database's password. `docker compose down -v` deletes the volumes, including every ingested paper, and `init.sql` then runs again on the next start.
+- **Settings.** `src/config.py` reads the connection settings from environment variables, with local defaults (`localhost`, 5432, `postgres`). Compose overrides the host with `POSTGRES_HOST=db` (the service name on the private network) and sets `OLLAMA_HOST`. The database port is not published. Only the API's port 8000 is.
+- **The image.** `python:3.14-slim` with CPU-only PyTorch. `.dockerignore` keeps `.env`, PDFs, results, notebooks and tests out of it. The packages are the ones pinned in `requirements.txt`, including the `transformers` family, because the embedding model's remote code broke on a newer `transformers`.
+
 ## Stack
 
-Python · PyMuPDF · sentence-transformers (nomic-embed-text-v1.5, cross-encoder reranker) · NumPy · PostgreSQL + pgvector (HNSW, in Docker) · psycopg · Pydantic · Ollama (Llama 3.2 3B) · bm25s · LangChain · LangGraph · FastAPI · uvicorn · pytest · pandas
+Python · PyMuPDF · sentence-transformers (nomic-embed-text-v1.5, cross-encoder reranker) · NumPy · PostgreSQL + pgvector (HNSW, in Docker) · psycopg · Pydantic · Ollama (Llama 3.2 3B) · bm25s · LangChain · LangGraph · FastAPI · uvicorn · Docker + Docker Compose · pytest · pandas
 
 ## Run it
 
-**Prerequisites:** Python 3.12+ (developed on 3.14), [Ollama](https://ollama.com) with `llama3.2:3b` pulled, and (for the pgvector path) a local Postgres with the pgvector extension. Put `POSTGRES_PASSWORD` in a `.env` file.
+**Prerequisites:** Python 3.12+ (developed on 3.14), [Ollama](https://ollama.com) with `llama3.2:3b` pulled, and (for the pgvector path) a local Postgres with the pgvector extension. Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD`; the other connection settings default to local values (see `src/config.py`). To run everything in containers instead, see Run with Docker above.
 
 ```bash
 pip install -r requirements.txt        # runtime packages
@@ -173,6 +191,7 @@ src/build.py           build an index for one chunking configuration
 src/ask.py             ask one question from the command line
 src/evaluate.py        run the evaluation set, write results to results/
 src/crag.py            LangGraph corrective-RAG flow: retrieve, grade, rewrite, generate, refuse
+src/config.py          database settings read from environment variables (.env)
 src/utils.py           ingest helpers: load_pages, split_sections, clean_section, build_chunk, load_index
 src/app/main.py        FastAPI app: /health, /ask, /ingest
 src/app/schemas.py     request and response models
@@ -182,6 +201,11 @@ src/indexing.ipynb     load embeddings into Postgres/pgvector
 tests/test_guardrails.py  pytest guardrail tests
 tests/test_api.py      pytest route tests for the API (fake graph, monkeypatched ingest)
 requirements*.txt      runtime packages, and dev packages for the tests
+Dockerfile             image for the API (CPU-only torch)
+compose.yaml           API + Postgres/pgvector stack
+db/init.sql            creates the pgvector extension, chain_rag table and HNSW index on an empty database
+.env.example           template for .env (empty password)
+.dockerignore          keeps secrets, data and notebooks out of the image
 docs/DESIGN_NOTE.MD    design decisions and reasoning per stage
 data/input/            evaluation dataset
 results/               one spreadsheet per experiment run
@@ -195,6 +219,7 @@ The hybrid, rerank and multi-query experiments live in a notebook, not in `src/`
 - Hallucination and answer graders for the CRAG flow, neighbour-chunk expansion for multi-part questions, and a larger local grader model
 - Automated evaluation (retrieval metrics plus LLM-as-judge) to replace manual grading
 - Better table extraction for merged cells
-- Relative paths and config instead of hard-coded local paths (the tests currently add an absolute path to `sys.path`, and the database connection settings are hard-coded)
-- A container (Docker and compose), CI with an evaluation check, and a deployed version (Cloud Run)
+- Relative paths instead of hard-coded local paths (the tests currently add an absolute path to `sys.path`)
+- CI with an evaluation check (GitHub Actions) and a deployed version (Cloud Run)
 - API follow-ups: load the embedding model and database connection once (`crag.py` and `utils.py` each load their own copy of the model), a connection pool, the shared models in one module, and real access control, since `doc_id` is only a filter the caller chooses
+- Container follow-ups: Ollama still runs on the host (a deployed version needs a hosted model endpoint and a hosted database), a script to load all 21 papers, pinning the embedding model's revision (it runs remote code via `trust_remote_code`), and a lock file for the transitive dependencies
