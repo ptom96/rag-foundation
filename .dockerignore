@@ -1,0 +1,14 @@
+ragenv/
+**/.env
+**/__pycache__/
+data/
+results/
+output/
+**/*.ipynb
+.git
+tests/
+**/*.pyc
+.pytest_cache
+docs/
+requirements-dev.txt
+.DS_Store
