@@ -1,5 +1,4 @@
 import sys
-sys.path.insert(0, "/Users/tomthomas/Documents/rag-foundation/src")
 import pytest
 from fastapi.testclient import TestClient
 from fastapi import UploadFile
