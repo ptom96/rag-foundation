@@ -254,7 +254,7 @@ def main():
     parser = argparse.ArgumentParser(description="Print the evaluation scorecard for one results file.")
     parser.add_argument("results_file", help="path to a results .xlsx file, e.g. results/crag_joint_grader_test4.xlsx")
     parser.add_argument("--fail_under", type = float, default=0.89)
-    parser.add_argument("--only_hit", actions = "store_true", help="restrict to hit@top5")
+    parser.add_argument("--only_hit", action = "store_true", help="restrict to hit@top5")
     parser.add_argument("--judge", action="store_true",
                         help="also run the LLM judge (needs Ollama; about 13 s per answered row)")
     args = parser.parse_args()
