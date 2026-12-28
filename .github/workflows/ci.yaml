@@ -25,3 +25,16 @@ jobs:
     steps: 
       - uses: actions/checkout@v7
       - run: "pg_isready -h localhost -p 5432"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: "pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu"
+      - run: "pip install --no-cache-dir -r requirements-dev.txt"
+      - run: "psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f db/init.sql"
+        env:
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+      - uses: actions/cache@v6
+        with: 
+          path: ~/.cache/huggingface
+          key: "hf-nomic-embed-text-v1.5"
+      - run: python -m pytest -m "not integration" -v
