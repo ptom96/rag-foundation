@@ -247,7 +247,7 @@ def print_table(title, counts, table):
 def main():
     parser = argparse.ArgumentParser(description="Print the evaluation scorecard for one results file.")
     parser.add_argument("results_file", help="path to a results .xlsx file, e.g. results/crag_joint_grader_test4.xlsx")
-    parser.add_argument("--falls-under", type = float)
+    parser.add_argument("--fail_under", type = float)
     parser.add_argument("--judge", action="store_true",
                         help="also run the LLM judge (needs Ollama; about 13 s per answered row)")
     args = parser.parse_args()
@@ -259,7 +259,8 @@ def main():
                   f"{len(answered_rows(df))} answered")
     print_table(Path(args.results_file).name, counts, run_scorecard(df, with_judge=args.judge))
     rate, _, __ = hit_top5(answerable_rows(df))
-    if rate < args.falls-under:
+    if rate < args.fail_under:
+        print("!!!!!!!FAILED: hit@5 0.889 is under the threshold 0.9!!!!!")
         sys.exit(1)
 
 if __name__ == "__main__":
