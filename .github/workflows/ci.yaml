@@ -38,4 +38,5 @@ jobs:
           path: ~/.cache/huggingface
           key: "hf-nomic-embed-text-v1.5"
       - run: python -m pytest -m "not integration" -v
-      - run: python src/scoreboard.py results/crag_joint_grader_test4.xlsx --fail_under 0.89
+      - run: python src/retrieval_eval.py
+      - run: python src/scoreboard.py output/retrieval_eval.xlsx --fail_under 0.89 --only_hit
