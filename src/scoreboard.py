@@ -138,6 +138,7 @@ def latency(df):
 
 # ---------------------------------------------------------------- runner ----
 ROOT = Path(__file__).resolve().parent.parent
+RESULT_PATH = ROOT / "output" / "retrieval_eval.xlsx"
 DATASET = ROOT / "data" / "input" / "evaluation_dataset.xlsx"
 
 
@@ -217,14 +218,19 @@ def judge_rows(df):
     return out
 
 
-def run_scorecard(df, with_judge=False):
+def run_scorecard(df, with_judge=False, only_hit=False):
     table = []
     jobs = list(METRICS)
     if with_judge:
         jobs.append(("judge", judge_rows))
     for name, fn in jobs:
         try:
-            table.extend(fn(df))
+            if only_hit and name == "hit@5":
+                table.extend(fn(df))
+            elif not only_hit:
+                table.extend(fn(df))
+            else:
+                continue
         except KeyError as exc:
             table.append((name, "skipped", "", f"missing column {exc}"))
         except Exception as exc:
@@ -247,7 +253,8 @@ def print_table(title, counts, table):
 def main():
     parser = argparse.ArgumentParser(description="Print the evaluation scorecard for one results file.")
     parser.add_argument("results_file", help="path to a results .xlsx file, e.g. results/crag_joint_grader_test4.xlsx")
-    parser.add_argument("--fail_under", type = float)
+    parser.add_argument("--fail_under", type = float, default=0.89)
+    parser.add_argument("--only_hit", action = "store_true", help="restrict to hit@top5")
     parser.add_argument("--judge", action="store_true",
                         help="also run the LLM judge (needs Ollama; about 13 s per answered row)")
     args = parser.parse_args()
@@ -257,7 +264,7 @@ def main():
         warnings.simplefilter("ignore")           # counts line only; the metrics warn for themselves
         counts = (f"rows: {len(df)} total, {len(answerable_rows(df))} answerable, "
                   f"{len(answered_rows(df))} answered")
-    print_table(Path(args.results_file).name, counts, run_scorecard(df, with_judge=args.judge))
+    print_table(Path(args.results_file).name, counts, run_scorecard(df, with_judge=args.judge, only_hit=args.only_hit))
     rate, _, __ = hit_top5(answerable_rows(df))
     if rate < args.fail_under:
         print("!!!!!!!FAILED: hit@5 0.889 is under the threshold 0.9!!!!!")
