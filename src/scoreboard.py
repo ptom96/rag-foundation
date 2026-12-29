@@ -267,7 +267,7 @@ def main():
     print_table(Path(args.results_file).name, counts, run_scorecard(df, with_judge=args.judge, only_hit=args.only_hit))
     rate, _, __ = hit_top5(answerable_rows(df))
     if rate < args.fail_under:
-        print("!!!!!!!FAILED: hit@5 0.889 is under the threshold 0.9!!!!!")
+        print(f"FAILED: hit@5 {rate:.3f} is under the threshold {args.fail_under}")
         sys.exit(1)
 
 if __name__ == "__main__":
