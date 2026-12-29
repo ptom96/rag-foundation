@@ -1,7 +1,8 @@
-from utils import load_pages, build_chunk, load_index, retrievepg
+from utils import load_index, retrievepg
 import pandas as pd
 from pathlib import Path
 import json
+import argparse
 from langchain_core.documents import Document
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -9,10 +10,7 @@ QUESTION_PATH = ROOT / "data" / "input" / "evaluation_dataset.xlsx"
 RESULT_PATH = ROOT / "output" / "retrieval_eval.xlsx"
 FIXTURE_PATH = ROOT / "results" / "fixture.json"
 
-with open(FIXTURE_PATH) as f:
-    fixture_data = json.load(f)
-
-def main():
+def main(load_only=False,skip_load=False):
     questions_df = pd.read_excel(QUESTION_PATH)
     top_k = 5
     section_tag = "Content"
@@ -20,21 +18,18 @@ def main():
     paper = None
     use_index = True
     debug = False
-    doc_id = None
     #load index
-    documents = [
-        Document(
-            page_content=item["text"],
-            metadata=item["metadata"],
-        )
-        for doc_id, items in fixture_data.items()
-        for item in items
-]
-    load_index(documents,doc_id)
+    if not skip_load:
+        with open(FIXTURE_PATH, encoding="utf-8") as f:
+            fixture_data = json.load(f)
+        for doc_id, items in fixture_data.items():
+            documents = [Document(page_content=i["text"], metadata=i["metadata"]) for i in items]
+            load_index(documents, doc_id)
+    if load_only:
+        return
     #retrieve and save results
     results = []
     for idx, row in questions_df.iterrows():
-        sentences = []
         citations = []
         question = row["question"]
         expected_answer = row["expected_answer"]
@@ -66,4 +61,11 @@ def main():
     results_df.to_excel(RESULT_PATH, index=False)
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Print the retrieval-eval flow.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--load_only", action="store_true", help="only to load index")
+    group.add_argument("--skip_load", action="store_true", help="skip indexing")
+    args = parser.parse_args()
+    load_only = args.load_only
+    skip_load = args.skip_load
+    main(load_only=load_only,skip_load=skip_load)
