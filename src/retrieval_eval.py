@@ -12,7 +12,7 @@ FIXTURE_PATH = ROOT / "results" / "fixture.json"
 
 def main(load_only=False,skip_load=False):
     questions_df = pd.read_excel(QUESTION_PATH)
-    top_k = 5
+    top_k = 1
     section_tag = "Content"
     ef_search = 400
     paper = None
