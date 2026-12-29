@@ -2,7 +2,7 @@
 
 A RAG pipeline over 21 arXiv papers on LLMs, embeddings and retrieval. It answers questions with sentence-level citations (paper ID + page), and every chunking, retrieval and routing choice is measured against a hand-labelled evaluation set.
 
-Built to learn RAG properly. The baseline is written by hand with no framework. I then rebuilt it in LangChain to see what a framework does and does not do for you, and added a LangGraph corrective-RAG flow with refusal paths and pytest guardrail tests. The baseline's design decisions are recorded in [`docs/DESIGN_NOTE.MD`](docs/DESIGN_NOTE.MD). Everything runs locally on free tools. The pipeline is also served as a FastAPI service (`/ask`, `/ingest`, `/health`) with route tests, and packaged with Docker Compose (API + Postgres).
+Built to learn RAG properly. The baseline is written by hand with no framework. I then rebuilt it in LangChain to see what a framework does and does not do for you, and added a LangGraph corrective-RAG flow with refusal paths and pytest guardrail tests. The baseline's design decisions are recorded in [`docs/DESIGN_NOTE.MD`](docs/DESIGN_NOTE.MD). Everything runs locally on free tools. The pipeline is also served as a FastAPI service (`/ask`, `/ingest`, `/health`) with route tests, and packaged with Docker Compose (API + Postgres). A scorecard measures retrieval, citations, refusals and latency (plus an LLM judge), and a GitHub Actions pipeline blocks any change that lowers retrieval quality.
 
 ## How it works
 
@@ -57,7 +57,7 @@ There are 20 hand-written questions, each with the expected answer, source paper
 - 3 table/figure
 - 2 not-in-corpus (to test refusal)
 
-`src/evaluate.py` runs the set and writes each run to `results/`. Answers are then graded manually as correct, partial or wrong.
+`src/evaluate.py` runs the set and writes each run to `results/`. Answers are then graded manually as correct, partial or wrong. The scorecard section below computes the main metrics from a results file automatically; the tables in this section are the hand-graded runs.
 
 | Chunking | Size / overlap | Retrieval hit@5* | Correct | Partial | Wrong |
 |---|---|---|---|---|---|
@@ -98,6 +98,29 @@ Same 20 questions throughout. Each row is a single run graded by hand with a 3B 
 - Table extraction: merged cells scramble values or drop row labels, and the GPT-3 release-year question is still not retrieved.
 - The 3B generator misreads table headers and copies whole rows. The 3B grader and rewriter are also a main limit of the CRAG flow.
 - 20 questions, one grader, single runs. The paper-filter evaluation used the answer key to pick the paper, so it shows the best case only.
+
+### Scorecard
+
+`src/scoreboard.py` reads one results file from `results/` and prints a single table. The expected paper, page and answer come from `data/input/evaluation_dataset.xlsx`, the single source of truth, and not from the results file, so older runs score the same way. Each metric uses only the rows it applies to (answerable, answered or refused) and prints its denominator.
+
+| Metric | What it counts |
+|---|---|
+| hit@5 | answerable questions whose expected paper and page are in the top 5 retrieved chunks |
+| citation correctness | answered questions where any citation matches the expected paper and page |
+| citation validity | citations that point at a chunk that was actually retrieved |
+| correct refusals | not-in-corpus questions that were refused |
+| false refusals | answerable questions that were refused |
+| latency | median, p90 and max seconds, split into answered and refused |
+
+On `results/crag_joint_grader_test4.xlsx` (the CRAG run): hit@5 94.4% (17 of 18), citation correctness 70.6% (12 of 17), citation validity 96.0% (24 of 25), correct refusals 2 of 2, false refusals 1 of 18, median latency 10.1 s (p90 16.2 s, max 20.2 s).
+
+`--judge` adds an LLM-judged correctness score: Qwen3.5 4B through Ollama, structured output, temperature 0, thinking off, about 13 s per answered row. It is stricter than my hand labels. It agreed with them on 14 of 18 rows while I tuned it, and on 13 of 17 (76%) in a separate check after I corrected the label mistakes it exposed (11 of 17 before the corrections, kappa about 0.47). I treat it as a regression signal, not as ground truth. Faithfulness is not built yet (it needs the retrieved chunk text stored with each result) and shows as "not built".
+
+```bash
+python src/scoreboard.py results/crag_joint_grader_test4.xlsx
+python src/scoreboard.py results/crag_joint_grader_test4.xlsx --judge      # needs Ollama
+python src/scoreboard.py output/retrieval_eval.xlsx --only_hit --fail_under 0.89   # the CI gate, exits 1 below the threshold
+```
 
 ## Guardrails
 
@@ -150,12 +173,31 @@ Then open `http://127.0.0.1:8000/docs`. Stop with Ctrl+C, or `docker compose dow
 - **The database starts empty.** On the first start, `db/init.sql` creates the `chain_rag` table and its HNSW index. Until a paper is ingested, every question is refused. Load a paper with `/ingest` on the docs page, or with `curl -F "file=@data/papers/2505.03275.pdf" http://127.0.0.1:8000/ingest`. The PDFs themselves are not in the repo.
 - **First start is slow.** The embedding model (about 550 MB) is downloaded into the `hf-cache` volume once, and later starts reuse it.
 - **One password, two jobs.** The `POSTGRES_PASSWORD` in `.env` is used to create the database and by the API to log in. Changing it after the database exists does not change the database's password. `docker compose down -v` deletes the volumes, including every ingested paper, and `init.sql` then runs again on the next start.
-- **Settings.** `src/config.py` reads the connection settings from environment variables, with local defaults (`localhost`, 5432, `postgres`). Compose overrides the host with `POSTGRES_HOST=db` (the service name on the private network) and sets `OLLAMA_HOST`. The database port is not published. Only the API's port 8000 is.
+- **Settings.** `src/config.py` reads the connection settings from environment variables, with local defaults (`localhost`, 5432, `postgres`). Compose overrides the host with `POSTGRES_HOST=db` (the service name on the private network) and sets `OLLAMA_HOST`. The API's port 8000 is published. The database port is published to `127.0.0.1` only (this machine), so tests run on the host can reach it; it is not open to the network.
 - **The image.** `python:3.14-slim` with CPU-only PyTorch. `.dockerignore` keeps `.env`, PDFs, results, notebooks and tests out of it. The packages are the ones pinned in `requirements.txt`, including the `transformers` family, because the embedding model's remote code broke on a newer `transformers`.
+
+## CI
+
+`.github/workflows/ci.yaml` runs on every push to `main` and every pull request into it.
+
+- **Setup:** a `pgvector/pgvector:pg17` service container loaded with `db/init.sql`, CPU-only PyTorch and `requirements-dev.txt` on Python 3.14, and a cache for the Hugging Face model.
+- **Unit tests:** `pytest -m "not integration"` runs 19 of the 34 tests. The other 15 are marked `integration` (`pytest.ini`) because they need Ollama and the full indexed corpus, so they run locally.
+- **Retrieval-only eval gate:** `src/retrieval_eval.py` loads `results/fixture.json` into Postgres (every chunk of the 21 papers, 8,160 in total, written by `src/make_fixture.py`, because the PDFs are not committed), retrieves the top 5 for each of the 20 questions with the production settings (Content chunks, `ef_search` 400, no LLM, no rewrite) and writes a results file. `scoreboard.py --only_hit --fail_under 0.89` then fails the job if hit@5 is under 0.89. The baseline is 17 of 18 (0.944), and 16 of 18 is 0.889, so one extra miss fails the build.
+- **Cache:** embedding 8,160 chunks takes 11 to 22 minutes on a runner. The built `chain_rag` table is saved as a CSV (`\copy`) and cached under a key that includes a hash of the fixture, so later runs restore it and finish in under 3 minutes (down from 14 to 25). A pull request can read caches saved on `main`, so after the fixture changes the first run on `main` is slow once.
+- **Blocking:** a repository ruleset on `main` requires the `test` check. A test pull request that lowered `top_k` from 5 to 1 scored hit@5 72.2% (13 of 18), failed the gate and could not be merged.
+
+```bash
+docker compose up -d db                      # local Postgres on 127.0.0.1:5432
+python src/retrieval_eval.py --load_only     # build the index from the fixture
+python src/retrieval_eval.py --skip_load     # retrieve and write output/retrieval_eval.xlsx
+python src/scoreboard.py output/retrieval_eval.xlsx --only_hit --fail_under 0.89
+```
+
+**Limits:** CI measures retrieval only. The generator, grader, citations and the judge need Ollama and run on my machine, so a regression there is not caught in CI. The CI baseline (plain retrieval) is not the CRAG run's number. The fixture is a snapshot of the chunks, so if the chunking logic changes, regenerate it with `python src/make_fixture.py` and commit it. Approximate (HNSW) search can shift a rank slightly between index rebuilds.
 
 ## Stack
 
-Python · PyMuPDF · sentence-transformers (nomic-embed-text-v1.5, cross-encoder reranker) · NumPy · PostgreSQL + pgvector (HNSW, in Docker) · psycopg · Pydantic · Ollama (Llama 3.2 3B) · bm25s · LangChain · LangGraph · FastAPI · uvicorn · Docker + Docker Compose · pytest · pandas
+Python · PyMuPDF · sentence-transformers (nomic-embed-text-v1.5, cross-encoder reranker) · NumPy · PostgreSQL + pgvector (HNSW, in Docker) · psycopg · Pydantic · Ollama (Llama 3.2 3B; Qwen3.5 4B as judge) · bm25s · LangChain · LangGraph · FastAPI · uvicorn · Docker + Docker Compose · GitHub Actions · pytest · pandas
 
 ## Run it
 
@@ -177,7 +219,7 @@ python src/evaluate.py --run_name my_run
 
 The PDFs aren't committed. Download them from arXiv using the IDs in `papers.txt`.
 
-**Corrective RAG and guardrail tests:** the graph is in `src/crag.py` (`build_graph()` returns the graph to compile). The tests need the Postgres container and Ollama running.
+**Corrective RAG and guardrail tests:** the graph is in `src/crag.py` (`build_graph()` returns the graph to compile). The 15 tests marked `integration` need the Postgres container with all 21 papers loaded and Ollama running. `python -m pytest -m "not integration"` runs the other 19, which need neither Ollama nor the loaded corpus (importing the app still opens a Postgres connection, so a Postgres that answers is required).
 
 ```bash
 python -m pytest -v tests/test_guardrails.py
@@ -190,6 +232,10 @@ src/pipeline.py        parsing, cleaning, chunking, embedding, retrieval, answer
 src/build.py           build an index for one chunking configuration
 src/ask.py             ask one question from the command line
 src/evaluate.py        run the evaluation set, write results to results/
+src/scoreboard.py      scorecard for one results file, with the CI threshold gate
+src/judge.py           LLM judge for answer correctness (Ollama)
+src/retrieval_eval.py  retrieval-only eval over the fixture index (used by CI)
+src/make_fixture.py    write results/fixture.json from the PDFs
 src/crag.py            LangGraph corrective-RAG flow: retrieve, grade, rewrite, generate, refuse
 src/config.py          database settings read from environment variables (.env)
 src/utils.py           ingest helpers: load_pages, split_sections, clean_section, build_chunk, load_index
@@ -206,9 +252,11 @@ compose.yaml           API + Postgres/pgvector stack
 db/init.sql            creates the pgvector extension, chain_rag table and HNSW index on an empty database
 .env.example           template for .env (empty password)
 .dockerignore          keeps secrets, data and notebooks out of the image
+.github/workflows/ci.yaml  CI: unit tests, retrieval-only eval gate, index cache
+pytest.ini             pythonpath and the integration marker
 docs/DESIGN_NOTE.MD    design decisions and reasoning per stage
 data/input/            evaluation dataset
-results/               one spreadsheet per experiment run
+results/               one spreadsheet per experiment run; fixture.json is the chunk snapshot CI loads
 ```
 
 The hybrid, rerank and multi-query experiments live in a notebook, not in `src/`.
@@ -217,9 +265,8 @@ The hybrid, rerank and multi-query experiments live in a notebook, not in `src/`
 
 - Guardrail follow-ups: a list-based permission filter, brace-form emails in the PII mask, and a harder injection payload with a code-level defence
 - Hallucination and answer graders for the CRAG flow, neighbour-chunk expansion for multi-part questions, and a larger local grader model
-- Automated evaluation (retrieval metrics plus LLM-as-judge) to replace manual grading
+- Faithfulness in the scorecard (needs the retrieved chunk text stored with each result), and a comparison of my judge against Ragas and human labels
 - Better table extraction for merged cells
-- Relative paths instead of hard-coded local paths (the tests currently add an absolute path to `sys.path`)
-- CI with an evaluation check (GitHub Actions) and a deployed version (Cloud Run)
+- A deployed version (Cloud Run); CI follow-ups: a lazy database connection so unit tests need no database, and moving the fixture out of `results/`
 - API follow-ups: load the embedding model and database connection once (`crag.py` and `utils.py` each load their own copy of the model), a connection pool, the shared models in one module, and real access control, since `doc_id` is only a filter the caller chooses
 - Container follow-ups: Ollama still runs on the host (a deployed version needs a hosted model endpoint and a hosted database), a script to load all 21 papers, pinning the embedding model's revision (it runs remote code via `trust_remote_code`), and a lock file for the transitive dependencies
