@@ -38,5 +38,28 @@ jobs:
           path: ~/.cache/huggingface
           key: "hf-nomic-embed-text-v1.5"
       - run: python -m pytest -m "not integration" -v
-      - run: python src/retrieval_eval.py
+      - run: mkdir -p output
+
+      - name: Look for a saved database
+        id: dbcache
+        uses: actions/cache@v6
+        with:
+          path: output/chain_rag.csv
+          key: chain-rag-nomic-embed-text-v1.5-v1-${{ hashFiles('results/fixture.json') }}
+
+      - name: Build the index (only when nothing was cached)
+        if: steps.dbcache.outputs.cache-hit != 'true'
+        run: |
+          python src/retrieval_eval.py --load_only
+          psql -h localhost -U postgres -d postgres -c "\copy chain_rag TO 'output/chain_rag.csv' CSV"
+        env:
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+
+      - name: Restore the index (only when a cache was found)
+        if: steps.dbcache.outputs.cache-hit == 'true'
+        run: psql -h localhost -U postgres -d postgres -c "\copy chain_rag FROM 'output/chain_rag.csv' CSV"
+        env:
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+
+      - run: python src/retrieval_eval.py --skip_load
       - run: python src/scoreboard.py output/retrieval_eval.xlsx --fail_under 0.89 --only_hit
